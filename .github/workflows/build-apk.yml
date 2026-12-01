@@ -1,4 +1,4 @@
-name: Build 120Hz Offline KP Personal Master APK
+name: Build 120Hz Offline KP APK & Auto-Update Bundle
 
 on:
   push:
@@ -28,52 +28,54 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Auto-Unzip, Bundle Offline Ephemeris & Obfuscate JS
+      - name: Auto-Unzip, Bundle Offline Ephemeris, Obfuscate & Build OTA Bundle
         run: |
           set -e
           ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: No .zip file found in repository root!"
-            exit 1
-          fi
-          echo "Building Live Web from: $ZIP_FILE"
-          rm -rf app_src www
-          mkdir -p app_src www
+          [ -z "$ZIP_FILE" ] && echo "ERROR: No .zip file found!" && exit 1
+          rm -rf app_src www && mkdir -p app_src www
           unzip -o "$ZIP_FILE" -d app_src
-
           SRC_DIR="app_src"
-          if [ ! -f "$SRC_DIR/index.html" ]; then
-            FOUND=$(find "$SRC_DIR" -maxdepth 3 -name "index.html" | head -n 1)
-            [ -n "$FOUND" ] && SRC_DIR=$(dirname "$FOUND")
-          fi
-
-          for f in index.html index-si.html kp-ui.css kp-ui.js kp-ai.js kp-rules.js manifest.json manifest.webmanifest sw.js favicon.png icon-192.png icon-512.png icon-maskable-192.png icon-maskable-512.png apple-touch-icon.png og-image.png astronomy.browser.min.js; do
+          [ ! -f "$SRC_DIR/index.html" ] && FOUND=$(find "$SRC_DIR" -maxdepth 3 -name "index.html" | head -n 1) && [ -n "$FOUND" ] && SRC_DIR=$(dirname "$FOUND")
+          for f in index.html index-si.html kp-ui.css kp-ui.js kp-ai.js kp-rules.js manifest.json manifest.webmanifest sw.js version.json favicon.png icon-192.png icon-512.png icon-maskable-192.png icon-maskable-512.png apple-touch-icon.png og-image.png astronomy.browser.min.js; do
             [ -f "$SRC_DIR/$f" ] && cp "$SRC_DIR/$f" www/
           done
-
           curl -fsSL https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js -o www/astronomy.browser.min.js || true
           if [ -s www/astronomy.browser.min.js ]; then
             sed -i 's|https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js|astronomy.browser.min.js|g' www/index.html www/index-si.html
           fi
-
           npm install --no-save --no-audit --no-fund javascript-obfuscator
           for jsf in www/kp-ui.js www/kp-ai.js; do
             if [ -f "$jsf" ]; then
-              npx javascript-obfuscator "$jsf" --output "$jsf" \
-                --compact true \
-                --string-array true \
-                --string-array-encoding base64 \
-                --string-array-threshold 0.8 \
-                --rename-globals false \
-                --control-flow-flattening false \
-                --self-defending false \
-                --target browser
-              echo "Obfuscated $jsf successfully."
+              npx javascript-obfuscator "$jsf" --output "$jsf" --compact true --string-array true --string-array-encoding base64 --string-array-threshold 0.8 --rename-globals false --control-flow-flattening false --self-defending false --target browser
             fi
           done
-
-          VER_ID="${GITHUB_RUN_NUMBER}-$(date +%s)"
-          printf '{"version":"%s","zip":"%s","builtAt":"%s"}\n' "$VER_ID" "$ZIP_FILE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > www/version.json
+          python3 - << 'PYEOF'
+          import json, os, zipfile, datetime
+          run_no = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+          is_pers = os.path.exists("www/kp-rules.js")
+          app_key = "kp-personal" if is_pers else "kp-pro"
+          base_ver = "7.0.0" if is_pers else "50.0.0"
+          base_build = 70000 if is_pers else 500000
+          if os.path.exists("www/version.json"):
+              try:
+                  vj = json.load(open("www/version.json", encoding="utf-8"))
+                  app_key = vj.get("app", app_key)
+                  base_ver = vj.get("version", base_ver)
+                  base_build = int(vj.get("build", base_build))
+              except Exception:
+                  pass
+          final_build = base_build + (run_no % 9000)
+          final_ver = f"{base_ver}-r{run_no}"
+          ota_files = [f for f in ["index.html","index-si.html","kp-ui.css","kp-ui.js","kp-ai.js","kp-rules.js","manifest.json","manifest.webmanifest","sw.js"] if os.path.exists(os.path.join("www", f))]
+          meta = {"app": app_key, "version": final_ver, "build": final_build, "bundle": "ota-bundle.zip", "files": ota_files, "builtAt": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")}
+          with open("www/version.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+          with zipfile.ZipFile("www/ota-bundle.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for fn in ota_files + ["version.json"]:
+                  zf.write(os.path.join("www", fn), arcname=fn)
+          print("OTA bundle ready:", meta)
+          PYEOF
           touch www/.nojekyll
 
       - name: Setup Pages
@@ -113,70 +115,49 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Prepare 100% Offline Bundle in www/
+      - name: Prepare 100% Offline Bundle & Auto-Detect Pro/Personal
         run: |
           set -e
           ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: No .zip file found in repository root!"
-            exit 1
-          fi
-          rm -rf app_src www
-          mkdir -p app_src www
+          [ -z "$ZIP_FILE" ] && echo "ERROR: No .zip file found!" && exit 1
+          rm -rf app_src www && mkdir -p app_src www
           unzip -o "$ZIP_FILE" -d app_src
-
           SRC_DIR="app_src"
-          if [ ! -f "$SRC_DIR/index.html" ]; then
-            FOUND=$(find "$SRC_DIR" -maxdepth 3 -name "index.html" | head -n 1)
-            [ -n "$FOUND" ] && SRC_DIR=$(dirname "$FOUND")
-          fi
-
-          for f in index.html index-si.html kp-ui.css kp-ui.js kp-ai.js kp-rules.js manifest.json manifest.webmanifest sw.js favicon.png icon-192.png icon-512.png icon-maskable-192.png icon-maskable-512.png apple-touch-icon.png og-image.png astronomy.browser.min.js; do
+          [ ! -f "$SRC_DIR/index.html" ] && FOUND=$(find "$SRC_DIR" -maxdepth 3 -name "index.html" | head -n 1) && [ -n "$FOUND" ] && SRC_DIR=$(dirname "$FOUND")
+          for f in index.html index-si.html kp-ui.css kp-ui.js kp-ai.js kp-rules.js manifest.json manifest.webmanifest sw.js version.json favicon.png icon-192.png icon-512.png icon-maskable-192.png icon-maskable-512.png apple-touch-icon.png og-image.png astronomy.browser.min.js; do
             [ -f "$SRC_DIR/$f" ] && cp "$SRC_DIR/$f" www/
           done
-
           curl -fsSL https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js -o www/astronomy.browser.min.js || true
           if [ -s www/astronomy.browser.min.js ]; then
             sed -i 's|https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js|astronomy.browser.min.js|g' www/index.html www/index-si.html
           fi
-
           npm install --no-save --no-audit --no-fund javascript-obfuscator
           for jsf in www/kp-ui.js www/kp-ai.js; do
             if [ -f "$jsf" ]; then
-              npx javascript-obfuscator "$jsf" --output "$jsf" \
-                --compact true \
-                --string-array true \
-                --string-array-encoding base64 \
-                --string-array-threshold 0.8 \
-                --rename-globals false \
-                --control-flow-flattening false \
-                --self-defending false \
-                --target browser
-              echo "Obfuscated $jsf for APK."
+              npx javascript-obfuscator "$jsf" --output "$jsf" --compact true --string-array true --string-array-encoding base64 --string-array-threshold 0.8 --rename-globals false --control-flow-flattening false --self-defending false --target browser
             fi
           done
-
           [ -f "$SRC_DIR/icon-512.png" ] && cp "$SRC_DIR/icon-512.png" ./icon-512.png
           [ -f "$SRC_DIR/package.json" ] && cp "$SRC_DIR/package.json" ./package.json
-          if [ ! -f package.json ]; then
-            printf '%s\n' '{"name":"kp-personal-master","version":"2.0.0","private":true,"dependencies":{"@capacitor/core":"^6.1.2"},"devDependencies":{"@capacitor/android":"^6.1.2","@capacitor/cli":"^6.1.2"}}' > package.json
-          fi
-
-          cat > capacitor.config.json << 'EOF'
-          {
-            "appId": "com.kpastrology.personal",
-            "appName": "KP Personal Master",
-            "webDir": "www",
-            "server": {
-              "androidScheme": "https",
-              "cleartext": true
-            },
-            "android": {
-              "allowMixedContent": true,
-              "backgroundColor": "#070c14"
-            }
-          }
-          EOF
+          python3 - << 'PYEOF'
+          import json, os
+          is_pers = os.path.exists("www/kp-rules.js")
+          app_id = "com.kpastrology.personal" if is_pers else "com.kpastrology.aipro"
+          app_name = "KP Personal Master" if is_pers else "KP Astrology AI Pro"
+          if os.path.exists("app_src/capacitor.config.json"):
+              try:
+                  cc = json.load(open("app_src/capacitor.config.json", encoding="utf-8"))
+                  app_id = cc.get("appId", app_id)
+                  app_name = cc.get("appName", app_name)
+              except Exception:
+                  pass
+          cap = {"appId": app_id, "appName": app_name, "webDir": "www", "server": {"androidScheme": "https", "cleartext": True}, "android": {"allowMixedContent": True, "backgroundColor": "#070c14"}}
+          json.dump(cap, open("capacitor.config.json", "w", encoding="utf-8"), indent=2)
+          if not os.path.exists("package.json"):
+              pkg = {"name": "kp-personal-master" if is_pers else "kp-astrology-ai-pro", "version": "7.0.0" if is_pers else "50.0.0", "private": True, "dependencies": {"@capacitor/core": "^6.1.2"}, "devDependencies": {"@capacitor/android": "^6.1.2", "@capacitor/cli": "^6.1.2"}}
+              json.dump(pkg, open("package.json", "w", encoding="utf-8"), indent=2)
+          print("Detected Android App:", app_id, "|", app_name)
+          PYEOF
 
       - name: Install Capacitor & Generate Android Project
         run: |
@@ -184,168 +165,422 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Enable Native 120Hz, Native Android A4 PDF Print & Custom Icons
+      - name: Enable 120Hz, Native Silent In-App OTA Auto-Update, A4 PDF Print & Icons
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
           python3 -c "import PIL" 2>/dev/null || python3 -m pip install --break-system-packages --quiet pillow || true
-          python3 - << 'EOF'
-          import os
+          python3 - << 'PYEOF'
+          import os, json, textwrap
 
           mf = 'android/app/src/main/AndroidManifest.xml'
-          with open(mf, 'r', encoding='utf-8') as f:
-              xml = f.read()
-          perms = [
+          xml = open(mf, encoding='utf-8').read()
+          for p in [
               '<uses-permission android:name="android.permission.INTERNET" />',
               '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
               '<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />',
               '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />'
-          ]
-          for p in perms:
+          ]:
               if p not in xml:
                   xml = xml.replace('<application', p + '\n    <application', 1)
           if 'usesCleartextTraffic' not in xml:
               xml = xml.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
           if 'hardwareAccelerated' not in xml:
               xml = xml.replace('<application', '<application android:hardwareAccelerated="true"', 1)
-          with open(mf, 'w', encoding='utf-8') as f:
-              f.write(xml)
+          open(mf, 'w', encoding='utf-8').write(xml)
 
-          ma = 'android/app/src/main/java/com/kpastrology/personal/MainActivity.java'
+          cap = json.load(open('capacitor.config.json', encoding='utf-8'))
+          app_id = cap['appId']
+          app_name = cap['appName']
+          is_pers = os.path.exists('www/kp-rules.js')
+          app_key = 'kp-personal' if is_pers else 'kp-pro'
+          base_ver = '7.0.0' if is_pers else '50.0.0'
+          base_build = 70000 if is_pers else 500000
+          if os.path.exists('www/version.json'):
+              try:
+                  vj = json.load(open('www/version.json', encoding='utf-8'))
+                  app_key = vj.get('app', app_key)
+                  base_ver = vj.get('version', base_ver)
+                  base_build = int(vj.get('build', base_build))
+              except Exception:
+                  pass
+          run_no = int(os.environ.get('GITHUB_RUN_NUMBER', '1'))
+          apk_build = base_build + (run_no % 9000)
+          apk_ver = f"{base_ver}-r{run_no}"
+          is_priv = os.environ.get('IS_PRIVATE', 'false').lower() == 'true'
+          live_url = '' if is_priv else f"https://{os.environ.get('REPO_OWNER','').lower()}.github.io/{os.environ.get('REPO_NAME','')}/"
+          cf_url = '' if is_pers else 'https://kp-astrology-pro-ai.vihangarasanjanawithanage39.workers.dev/'
+          urls_java = f'new String[]{{ "{live_url}", "{cf_url}" }}' if cf_url else f'new String[]{{ "{live_url}" }}'
+
+          ma = f"android/app/src/main/java/{app_id.replace('.', '/')}/MainActivity.java"
           if os.path.exists(ma):
-              java_code = '''package com.kpastrology.personal;
+              java_code = textwrap.dedent('''
+              package __APP_ID__;
 
-          import android.content.Context;
-          import android.content.Intent;
-          import android.os.Build;
-          import android.os.Bundle;
-          import android.print.PrintAttributes;
-          import android.print.PrintDocumentAdapter;
-          import android.print.PrintManager;
-          import android.view.Display;
-          import android.view.View;
-          import android.view.WindowManager;
-          import android.webkit.JavascriptInterface;
-          import android.webkit.WebView;
-          import android.webkit.WebViewClient;
-          import com.getcapacitor.BridgeActivity;
+              import android.content.Context;
+              import android.content.Intent;
+              import android.content.SharedPreferences;
+              import android.content.res.AssetManager;
+              import android.os.Build;
+              import android.os.Bundle;
+              import android.print.PrintAttributes;
+              import android.print.PrintDocumentAdapter;
+              import android.print.PrintManager;
+              import android.view.Display;
+              import android.view.View;
+              import android.view.WindowManager;
+              import android.webkit.JavascriptInterface;
+              import android.webkit.WebView;
+              import android.webkit.WebViewClient;
+              import com.getcapacitor.BridgeActivity;
+              import java.io.*;
+              import java.net.*;
+              import java.nio.charset.StandardCharsets;
+              import java.util.*;
+              import java.util.zip.*;
+              import org.json.*;
 
-          public class MainActivity extends BridgeActivity {
-              private WebView printWebView;
+              public class MainActivity extends BridgeActivity {
+                  private static final String OTA_APP_ID = "__APP_KEY__";
+                  private static final long APK_BUILD = __APK_BUILD__L;
+                  private static final String APK_VER_STR = "__APK_VER__";
+                  private static final String[] DEFAULT_OTA_URLS = __URLS_JAVA__;
+                  private static final String OTA_PREFS = "kp_ota_prefs";
+                  private static final String CAP_PREFS = "CapWebViewSettings";
+                  private WebView printWebView;
+                  private volatile boolean otaBusy = false;
+                  private volatile String pendingVer = "";
+                  private volatile String otaStatus = "idle";
 
-              @Override
-              public void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-                  enableHighRefreshRate();
-              }
-
-              @Override
-              public void onResume() {
-                  super.onResume();
-                  enableHighRefreshRate();
-                  try {
-                      if (getBridge() != null && getBridge().getWebView() != null) {
-                          WebView wv = getBridge().getWebView();
-                          wv.setLayerType(View.LAYER_TYPE_HARDWARE, null);
-                          wv.addJavascriptInterface(new AndroidPrintBridge(), "AndroidPrint");
-                      }
-                  } catch (Exception ignored) {}
-              }
-
-              public class AndroidPrintBridge {
-                  @JavascriptInterface
-                  public void printHtml(final String htmlDoc, final String jobName) {
-                      runOnUiThread(() -> {
-                          try {
-                              WebView wv = new WebView(MainActivity.this);
-                              wv.setWebViewClient(new WebViewClient() {
-                                  @Override
-                                  public void onPageFinished(WebView view, String url) {
-                                      PrintManager pm = (PrintManager) getSystemService(Context.PRINT_SERVICE);
-                                      if (pm != null) {
-                                          String name = (jobName != null && !jobName.isEmpty()) ? jobName : "KP-Personal-Report";
-                                          PrintDocumentAdapter adapter = view.createPrintDocumentAdapter(name);
-                                          PrintAttributes attrs = new PrintAttributes.Builder()
-                                                  .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
-                                                  .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
-                                                  .build();
-                                          pm.print(name, adapter, attrs);
-                                      }
-                                      printWebView = null;
-                                  }
-                              });
-                              wv.loadDataWithBaseURL("https://localhost/", htmlDoc, "text/html", "UTF-8", null);
-                              printWebView = wv;
-                          } catch (Exception ignored) {}
-                      });
+                  @Override
+                  public void onCreate(Bundle savedInstanceState) {
+                      syncOtaBeforeBridge();
+                      super.onCreate(savedInstanceState);
+                      enableHighRefreshRate();
+                      new Thread(() -> {
+                          try { Thread.sleep(3200); } catch (Exception ignored) {}
+                          checkOtaInBackground(false);
+                      }).start();
                   }
 
-                  @JavascriptInterface
-                  public void shareText(final String text, final String title) {
-                      runOnUiThread(() -> {
-                          try {
-                              Intent sendIntent = new Intent(Intent.ACTION_SEND);
-                              sendIntent.setType("text/plain");
-                              sendIntent.putExtra(Intent.EXTRA_SUBJECT, title != null ? title : "KP Personal Report");
-                              sendIntent.putExtra(Intent.EXTRA_TEXT, text);
-                              startActivity(Intent.createChooser(sendIntent, title != null ? title : "Share Report"));
-                          } catch (Exception ignored) {}
-                      });
-                  }
-              }
-
-              private void enableHighRefreshRate() {
-                  try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                          Display display = null;
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display = getDisplay();
-                          if (display == null) {
-                              WindowManager wm = getWindowManager();
-                              if (wm != null) display = wm.getDefaultDisplay();
+                  private void syncOtaBeforeBridge() {
+                      try {
+                          SharedPreferences op = getSharedPreferences(OTA_PREFS, MODE_PRIVATE);
+                          SharedPreferences cp = getSharedPreferences(CAP_PREFS, MODE_PRIVATE);
+                          long ab = op.getLong("active_build", 0L);
+                          File dir = new File(getFilesDir(), "kp_ota_active");
+                          if (ab > APK_BUILD && isValidBundleDir(dir)) {
+                              cp.edit().putString("serverBasePath", dir.getAbsolutePath()).commit();
+                          } else {
+                              cp.edit().remove("serverBasePath").commit();
                           }
-                          if (display != null) {
-                              Display.Mode current = display.getMode();
-                              Display.Mode best = current;
-                              for (Display.Mode m : display.getSupportedModes()) {
-                                  if (m.getPhysicalWidth() == current.getPhysicalWidth()
-                                          && m.getPhysicalHeight() == current.getPhysicalHeight()
-                                          && m.getRefreshRate() > best.getRefreshRate()) {
-                                      best = m;
-                                  }
+                      } catch (Exception ignored) {}
+                  }
+
+                  private boolean isValidBundleDir(File dir) {
+                      if (dir == null || !dir.isDirectory()) return false;
+                      String[] req = "kp-personal".equals(OTA_APP_ID)
+                              ? new String[]{"index.html", "index-si.html", "kp-ui.js", "kp-rules.js"}
+                              : new String[]{"index.html", "index-si.html", "kp-ui.js"};
+                      for (String fn : req) {
+                          File f = new File(dir, fn);
+                          if (!f.exists() || f.length() < 30000) return false;
+                      }
+                      return true;
+                  }
+
+                  @Override
+                  public void onResume() {
+                      super.onResume();
+                      enableHighRefreshRate();
+                      try {
+                          if (getBridge() != null && getBridge().getWebView() != null) {
+                              WebView wv = getBridge().getWebView();
+                              wv.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                              wv.addJavascriptInterface(new AndroidPrintBridge(), "AndroidPrint");
+                              wv.addJavascriptInterface(new AndroidOtaBridge(), "AndroidOta");
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  private void notifyJs(final String type, final String detail) {
+                      runOnUiThread(() -> {
+                          try {
+                              if (getBridge() != null && getBridge().getWebView() != null) {
+                                  String js = "window.kpOtaEvent&&window.kpOtaEvent(" + JSONObject.quote(type) + "," + JSONObject.quote(detail == null ? "" : detail) + ");";
+                                  getBridge().getWebView().evaluateJavascript(js, null);
                               }
-                              WindowManager.LayoutParams lp = getWindow().getAttributes();
-                              lp.preferredDisplayModeId = best.getModeId();
-                              lp.preferredRefreshRate = best.getRefreshRate();
-                              getWindow().setAttributes(lp);
-                          }
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  public class AndroidOtaBridge {
+                      @JavascriptInterface
+                      public String getInfo() {
+                          try {
+                              SharedPreferences op = getSharedPreferences(OTA_PREFS, MODE_PRIVATE);
+                              long ab = op.getLong("active_build", 0L);
+                              JSONObject j = new JSONObject();
+                              j.put("native", true);
+                              j.put("platform", "android");
+                              j.put("app", OTA_APP_ID);
+                              j.put("currentVer", ab > APK_BUILD ? op.getString("active_ver", APK_VER_STR) : APK_VER_STR);
+                              j.put("currentBuild", Math.max(APK_BUILD, ab));
+                              j.put("pendingVer", pendingVer);
+                              j.put("customUrl", op.getString("custom_url", ""));
+                              j.put("status", otaStatus);
+                              return j.toString();
+                          } catch (Exception e) { return "{}"; }
                       }
-                  } catch (Exception ignored) {}
+
+                      @JavascriptInterface
+                      public void setCustomUrl(final String url) {
+                          try {
+                              String u = url == null ? "" : url.trim();
+                              if (!u.isEmpty() && !u.endsWith("/")) u += "/";
+                              getSharedPreferences(OTA_PREFS, MODE_PRIVATE).edit().putString("custom_url", u).apply();
+                          } catch (Exception ignored) {}
+                      }
+
+                      @JavascriptInterface
+                      public void checkNow() { new Thread(() -> checkOtaInBackground(true)).start(); }
+
+                      @JavascriptInterface
+                      public void applyUpdate() {
+                          runOnUiThread(() -> {
+                              try {
+                                  File dir = new File(getFilesDir(), "kp_ota_active");
+                                  if (isValidBundleDir(dir) && getBridge() != null) {
+                                      pendingVer = "";
+                                      getSharedPreferences(CAP_PREFS, MODE_PRIVATE).edit().putString("serverBasePath", dir.getAbsolutePath()).commit();
+                                      getBridge().setServerBasePath(dir.getAbsolutePath());
+                                  }
+                              } catch (Exception ignored) {}
+                          });
+                      }
+                  }
+
+                  private void checkOtaInBackground(boolean manual) {
+                      if (otaBusy) return;
+                      otaBusy = true;
+                      otaStatus = "checking";
+                      try {
+                          SharedPreferences op = getSharedPreferences(OTA_PREFS, MODE_PRIVATE);
+                          long curBuild = Math.max(APK_BUILD, op.getLong("active_build", 0L));
+                          String curVer = op.getLong("active_build", 0L) > APK_BUILD ? op.getString("active_ver", APK_VER_STR) : APK_VER_STR;
+                          List<String> urls = new ArrayList<>();
+                          String custom = op.getString("custom_url", "").trim();
+                          if (!custom.isEmpty()) urls.add(custom);
+                          for (String u : DEFAULT_OTA_URLS) if (u != null && !u.trim().isEmpty() && !urls.contains(u.trim())) urls.add(u.trim());
+                          if (urls.isEmpty()) { otaStatus = "idle"; if (manual) notifyJs("nourl", ""); return; }
+                          boolean reached = false;
+                          for (String base : urls) {
+                              if (!base.endsWith("/")) base += "/";
+                              try {
+                                  String s = httpGetString(base + "version.json?t=" + System.currentTimeMillis());
+                                  if (s == null || s.trim().isEmpty()) continue;
+                                  JSONObject vj = new JSONObject(s);
+                                  if (!OTA_APP_ID.equals(vj.optString("app", ""))) continue;
+                                  reached = true;
+                                  long rb = vj.optLong("build", 0L);
+                                  String rv = vj.optString("version", "");
+                                  if (rb <= curBuild) { otaStatus = "uptodate"; if (manual) notifyJs("uptodate", rv.isEmpty() ? curVer : rv); return; }
+                                  otaStatus = "downloading";
+                                  notifyJs("downloading", rv);
+                                  File stage = new File(getFilesDir(), "kp_ota_stage");
+                                  deleteRec(stage); stage.mkdirs();
+                                  copyAssetsDir("public", stage);
+                                  boolean ok = false;
+                                  String bName = vj.optString("bundle", "");
+                                  if (!bName.isEmpty()) ok = downloadAndUnzip(base + bName + "?t=" + System.currentTimeMillis(), stage);
+                                  if (!ok) {
+                                      JSONArray arr = vj.optJSONArray("files");
+                                      if (arr != null && arr.length() > 0) {
+                                          ok = true;
+                                          for (int i = 0; i < arr.length(); i++) {
+                                              String fn = arr.optString(i, "").trim();
+                                              if (fn.isEmpty() || fn.contains("..") || fn.contains("/")) continue;
+                                              if (!httpDownloadFile(base + fn + "?t=" + System.currentTimeMillis(), new File(stage, fn))) { ok = false; break; }
+                                          }
+                                      }
+                                  }
+                                  if (ok) rewriteOfflineEphemeris(stage);
+                                  if (ok && isValidBundleDir(stage)) {
+                                      File active = new File(getFilesDir(), "kp_ota_active");
+                                      File bak = new File(getFilesDir(), "kp_ota_bak");
+                                      deleteRec(bak);
+                                      if (active.exists()) active.renameTo(bak);
+                                      if (stage.renameTo(active)) {
+                                          deleteRec(bak);
+                                          op.edit().putLong("active_build", rb).putString("active_ver", rv).commit();
+                                          getSharedPreferences(CAP_PREFS, MODE_PRIVATE).edit().putString("serverBasePath", active.getAbsolutePath()).commit();
+                                          pendingVer = rv; otaStatus = "ready"; notifyJs("ready", rv); return;
+                                      } else if (bak.exists()) bak.renameTo(active);
+                                  }
+                                  deleteRec(stage);
+                              } catch (Exception ignored) {}
+                          }
+                          otaStatus = "error";
+                          if (manual && !reached) notifyJs("error", "network");
+                      } finally { otaBusy = false; }
+                  }
+
+                  private void rewriteOfflineEphemeris(File dir) {
+                      File a = new File(dir, "astronomy.browser.min.js");
+                      if (!a.exists() || a.length() < 10000) return;
+                      String cdn = "https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js";
+                      for (String n : new String[]{"index.html", "index-si.html"}) {
+                          try {
+                              File f = new File(dir, n); if (!f.exists()) continue;
+                              ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                              try (InputStream is = new FileInputStream(f)) { byte[] b = new byte[8192]; int r; while ((r = is.read(b)) > 0) bos.write(b, 0, r); }
+                              String s = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                              if (s.contains(cdn)) try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(s.replace(cdn, "astronomy.browser.min.js").getBytes(StandardCharsets.UTF_8)); }
+                          } catch (Exception ignored) {}
+                      }
+                  }
+
+                  private void copyAssetsDir(String ap, File outDir) {
+                      try {
+                          AssetManager am = getAssets();
+                          String[] items = am.list(ap); if (items == null) return;
+                          for (String item : items) {
+                              String ch = ap + "/" + item; String[] sub = am.list(ch); File t = new File(outDir, item);
+                              if (sub != null && sub.length > 0) { t.mkdirs(); copyAssetsDir(ch, t); }
+                              else try (InputStream in = am.open(ch); FileOutputStream out = new FileOutputStream(t)) { byte[] b = new byte[8192]; int n; while ((n = in.read(b)) > 0) out.write(b, 0, n); } catch (Exception ignored) {}
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  private String httpGetString(String u) {
+                      HttpURLConnection c = null;
+                      try {
+                          c = (HttpURLConnection) new URL(u).openConnection();
+                          c.setConnectTimeout(8000); c.setReadTimeout(12000); c.setInstanceFollowRedirects(true); c.setRequestProperty("Cache-Control", "no-cache");
+                          if (c.getResponseCode() != 200) return null;
+                          ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                          try (InputStream is = c.getInputStream()) { byte[] b = new byte[4096]; int n; while ((n = is.read(b)) > 0) bos.write(b, 0, n); }
+                          return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                      } catch (Exception e) { return null; } finally { if (c != null) c.disconnect(); }
+                  }
+
+                  private boolean httpDownloadFile(String u, File dest) {
+                      HttpURLConnection c = null;
+                      try {
+                          c = (HttpURLConnection) new URL(u).openConnection();
+                          c.setConnectTimeout(10000); c.setReadTimeout(20000); c.setInstanceFollowRedirects(true); c.setRequestProperty("Cache-Control", "no-cache");
+                          if (c.getResponseCode() != 200) return false;
+                          try (InputStream is = new BufferedInputStream(c.getInputStream()); FileOutputStream fos = new FileOutputStream(dest)) { byte[] b = new byte[8192]; int n; while ((n = is.read(b)) > 0) fos.write(b, 0, n); }
+                          return dest.exists() && dest.length() > 0;
+                      } catch (Exception e) { return false; } finally { if (c != null) c.disconnect(); }
+                  }
+
+                  private boolean downloadAndUnzip(String u, File destDir) {
+                      File tmp = new File(getCacheDir(), "kp_ota_tmp.zip");
+                      try {
+                          if (!httpDownloadFile(u, tmp)) return false;
+                          String canon = destDir.getCanonicalPath() + File.separator;
+                          try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new FileInputStream(tmp)))) {
+                              ZipEntry ze; byte[] b = new byte[8192];
+                              while ((ze = zis.getNextEntry()) != null) {
+                                  if (ze.isDirectory()) continue;
+                                  String nm = new File(ze.getName()).getName(); if (nm.isEmpty()) continue;
+                                  File outF = new File(destDir, nm); if (!outF.getCanonicalPath().startsWith(canon)) continue;
+                                  try (FileOutputStream fos = new FileOutputStream(outF)) { int n; while ((n = zis.read(b)) > 0) fos.write(b, 0, n); }
+                                  zis.closeEntry();
+                              }
+                          }
+                          return true;
+                      } catch (Exception e) { return false; } finally { try { tmp.delete(); } catch (Exception ignored) {} }
+                  }
+
+                  private void deleteRec(File f) {
+                      if (f == null || !f.exists()) return;
+                      if (f.isDirectory()) { File[] ch = f.listFiles(); if (ch != null) for (File c : ch) deleteRec(c); }
+                      f.delete();
+                  }
+
+                  public class AndroidPrintBridge {
+                      @JavascriptInterface
+                      public void printHtml(final String htmlDoc, final String jobName) {
+                          runOnUiThread(() -> {
+                              try {
+                                  WebView wv = new WebView(MainActivity.this);
+                                  wv.setWebViewClient(new WebViewClient() {
+                                      @Override
+                                      public void onPageFinished(WebView view, String url) {
+                                          PrintManager pm = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+                                          if (pm != null) {
+                                              String nm = (jobName != null && !jobName.isEmpty()) ? jobName : "__APP_NAME__-Report";
+                                              pm.print(nm, view.createPrintDocumentAdapter(nm), new PrintAttributes.Builder().setMediaSize(PrintAttributes.MediaSize.ISO_A4).setMinMargins(PrintAttributes.Margins.NO_MARGINS).build());
+                                          }
+                                          printWebView = null;
+                                      }
+                                  });
+                                  wv.loadDataWithBaseURL("https://localhost/", htmlDoc, "text/html", "UTF-8", null);
+                                  printWebView = wv;
+                              } catch (Exception ignored) {}
+                          });
+                      }
+
+                      @JavascriptInterface
+                      public void shareText(final String text, final String title) {
+                          runOnUiThread(() -> {
+                              try {
+                                  Intent i = new Intent(Intent.ACTION_SEND);
+                                  i.setType("text/plain");
+                                  i.putExtra(Intent.EXTRA_SUBJECT, title != null ? title : "__APP_NAME__ Report");
+                                  i.putExtra(Intent.EXTRA_TEXT, text);
+                                  startActivity(Intent.createChooser(i, title != null ? title : "Share Report"));
+                              } catch (Exception ignored) {}
+                          });
+                      }
+                  }
+
+                  private void enableHighRefreshRate() {
+                      try {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                              Display d = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ? getDisplay() : null;
+                              if (d == null && getWindowManager() != null) d = getWindowManager().getDefaultDisplay();
+                              if (d != null) {
+                                  Display.Mode cur = d.getMode(), best = cur;
+                                  for (Display.Mode m : d.getSupportedModes()) {
+                                      if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight() && m.getRefreshRate() > best.getRefreshRate()) best = m;
+                                  }
+                                  WindowManager.LayoutParams lp = getWindow().getAttributes();
+                                  lp.preferredDisplayModeId = best.getModeId();
+                                  lp.preferredRefreshRate = best.getRefreshRate();
+                                  getWindow().setAttributes(lp);
+                              }
+                          }
+                      } catch (Exception ignored) {}
+                  }
               }
-          }
-          '''
-              lines = [ln[10:] if ln.startswith('          ') else ln for ln in java_code.splitlines()]
-              with open(ma, 'w', encoding='utf-8') as f:
-                  f.write('\n'.join(lines) + '\n')
-              print("Patched MainActivity.java with 120Hz + Native A4 PDF Print + Native Share.")
+              ''').lstrip('\n')
+              for k, v in [('__APP_ID__', app_id), ('__APP_NAME__', app_name), ('__APP_KEY__', app_key), ('__APK_BUILD__', str(apk_build)), ('__APK_VER__', apk_ver), ('__URLS_JAVA__', urls_java)]:
+                  java_code = java_code.replace(k, v)
+              open(ma, 'w', encoding='utf-8').write(java_code)
+              print("Patched MainActivity.java:", app_id, apk_ver)
 
           try:
               from PIL import Image
               if os.path.exists('icon-512.png'):
                   src = Image.open('icon-512.png').convert('RGBA')
-                  sizes = {'mipmap-mdpi': 48, 'mipmap-hdpi': 72, 'mipmap-xhdpi': 96, 'mipmap-xxhdpi': 144, 'mipmap-xxxhdpi': 192}
-                  res_dir = 'android/app/src/main/res'
-                  for folder, sz in sizes.items():
-                      d = os.path.join(res_dir, folder)
+                  for folder, sz in {'mipmap-mdpi':48,'mipmap-hdpi':72,'mipmap-xhdpi':96,'mipmap-xxhdpi':144,'mipmap-xxxhdpi':192}.items():
+                      d = os.path.join('android/app/src/main/res', folder)
                       if os.path.isdir(d):
                           im = src.resize((sz, sz), Image.Resampling.LANCZOS)
-                          for target in ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']:
-                              im.save(os.path.join(d, target), 'PNG')
-                  ad = os.path.join(res_dir, 'mipmap-anydpi-v26')
+                          for t in ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']:
+                              im.save(os.path.join(d, t), 'PNG')
+                  ad = 'android/app/src/main/res/mipmap-anydpi-v26'
                   if os.path.isdir(ad):
                       for fn in os.listdir(ad):
-                          if fn.endswith('.xml'):
-                              os.remove(os.path.join(ad, fn))
+                          if fn.endswith('.xml'): os.remove(os.path.join(ad, fn))
           except Exception as e:
               print("Icon step skipped:", e)
-          EOF
+          PYEOF
 
       - name: Build 120Hz Offline Android APK
         working-directory: android
@@ -357,11 +592,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk KP-Personal-Master-Offline.apk
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest KP-Personal-Master-Offline.apk --clobber
+          if [ -f www/kp-rules.js ]; then
+            APK_OUT="KP-Personal-Master-Offline.apk"
+            REL_TITLE="KP Personal Master (Android APK + Windows PC .exe)"
           else
-            gh release create latest KP-Personal-Master-Offline.apk \
-              --title "KP Personal Master (Android APK + Windows PC .exe)" \
-              --notes "100% Offline KP Personal Master — 487 Unique KP Rules + Horary 42 & Rule Timing Calendar."
+            APK_OUT="KP-Astrology-AI-Pro-Offline.apk"
+            REL_TITLE="KP Astrology AI Pro (Android APK + Windows PC .exe)"
+          fi
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$APK_OUT"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "$APK_OUT" --clobber
+          else
+            gh release create latest "$APK_OUT" --title "$REL_TITLE" --notes "100% Offline 120Hz Android APK with Silent In-App Auto-Update & Authentic KP Engine."
           fi
