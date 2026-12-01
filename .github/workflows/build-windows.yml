@@ -1,4 +1,4 @@
-name: Build KP Personal Master Windows PC (.exe Installer & Portable)
+name: Build KP Windows PC Software (.exe Installer & Portable + Auto-Update)
 
 on:
   push:
@@ -20,45 +20,35 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Prepare 100% Offline Desktop App & Electron Files
+      - name: Prepare 100% Offline Desktop App & Native Silent OTA Updater
         shell: bash
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
           set -e
           ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: No .zip file found in repository root!"
-            exit 1
-          fi
-          echo "Building Windows PC Software from: $ZIP_FILE"
-
-          rm -rf app_src pc_build
-          mkdir -p app_src pc_build/www pc_build/electron pc_build/build
+          [ -z "$ZIP_FILE" ] && echo "ERROR: No .zip file found!" && exit 1
+          rm -rf app_src pc_build && mkdir -p app_src pc_build/www pc_build/electron pc_build/build
           unzip -o "$ZIP_FILE" -d app_src
-
           SRC_DIR="app_src"
-          if [ ! -f "$SRC_DIR/index.html" ]; then
-            FOUND=$(find "$SRC_DIR" -maxdepth 3 -name "index.html" | head -n 1)
-            [ -n "$FOUND" ] && SRC_DIR=$(dirname "$FOUND")
-          fi
-
-          for f in index.html index-si.html kp-ui.css kp-ui.js kp-ai.js kp-rules.js manifest.json manifest.webmanifest sw.js favicon.png icon-192.png icon-512.png icon-maskable-192.png icon-maskable-512.png apple-touch-icon.png og-image.png astronomy.browser.min.js; do
+          [ ! -f "$SRC_DIR/index.html" ] && FOUND=$(find "$SRC_DIR" -maxdepth 3 -name "index.html" | head -n 1) && [ -n "$FOUND" ] && SRC_DIR=$(dirname "$FOUND")
+          for f in index.html index-si.html kp-ui.css kp-ui.js kp-ai.js kp-rules.js manifest.json manifest.webmanifest sw.js version.json favicon.png icon-192.png icon-512.png icon-maskable-192.png icon-maskable-512.png apple-touch-icon.png og-image.png astronomy.browser.min.js; do
             [ -f "$SRC_DIR/$f" ] && cp "$SRC_DIR/$f" pc_build/www/
           done
-
           curl -fsSL https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js -o pc_build/www/astronomy.browser.min.js || true
           if [ -s pc_build/www/astronomy.browser.min.js ]; then
             sed -i 's|https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js|astronomy.browser.min.js|g' pc_build/www/index.html pc_build/www/index-si.html
           fi
-
           if [ -f "$SRC_DIR/icon-512.png" ]; then
             cp "$SRC_DIR/icon-512.png" pc_build/build/icon.png
             python -c "import PIL" 2>/dev/null || python -m pip install --quiet pillow || true
-            python -c "from PIL import Image; Image.open('pc_build/build/icon.png').convert('RGBA').save('pc_build/build/icon.ico', format='ICO', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)]); print('Generated multi-size icon.ico via Pillow.')" || node -e "const fs=require('fs'),p=fs.readFileSync('pc_build/build/icon.png'),h=Buffer.alloc(22);h.writeUInt16LE(0,0);h.writeUInt16LE(1,2);h.writeUInt16LE(1,4);h.writeUInt16LE(1,10);h.writeUInt16LE(32,12);h.writeUInt32LE(p.length,14);h.writeUInt32LE(22,18);fs.writeFileSync('pc_build/build/icon.ico',Buffer.concat([h,p]));console.log('Generated icon.ico via Node fallback.');"
+            python -c "from PIL import Image; Image.open('pc_build/build/icon.png').convert('RGBA').save('pc_build/build/icon.ico', format='ICO', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])" || true
           fi
 
           cat > pc_build/electron/preload.js << 'EOF'
           const { contextBridge, ipcRenderer } = require('electron');
-
           contextBridge.exposeInMainWorld('KPDesktop', {
             isDesktop: true,
             platform: process.platform,
@@ -67,287 +57,233 @@ jobs:
             writeClipboard: (txt) => ipcRenderer.sendSync('kp:write-clip', String(txt || '')),
             savePdf: (html, defaultName) => ipcRenderer.invoke('kp:save-pdf', { html, defaultName }),
             printHtml: (html, title) => ipcRenderer.invoke('kp:print-html', { html, title }),
-            openExternal: (url) => ipcRenderer.invoke('kp:open-external', url)
+            openExternal: (url) => ipcRenderer.invoke('kp:open-external', url),
+            otaGetInfo: () => ipcRenderer.sendSync('kp:ota-info'),
+            otaSetUrl: (url) => ipcRenderer.sendSync('kp:ota-set-url', String(url || '')),
+            otaCheckNow: () => ipcRenderer.send('kp:ota-check'),
+            otaApply: (file) => ipcRenderer.send('kp:ota-apply', String(file || 'index-si.html'))
           });
           EOF
 
           cat > pc_build/electron/main.js << 'EOF'
           const { app, BrowserWindow, Menu, ipcMain, dialog, shell, clipboard } = require('electron');
-          const path = require('path');
-          const fs = require('fs');
-          const os = require('os');
-          const crypto = require('crypto');
+          const path = require('path'), fs = require('fs'), os = require('os'), crypto = require('crypto'), https = require('https'), http = require('http');
           const { execSync } = require('child_process');
 
-          let mainWin = null;
-          let cachedHwid = null;
+          const OTA_APP_ID = '__APP_KEY__';
+          const PRODUCT_NAME = '__PRODUCT_NAME__';
+          const EXE_BUILD = __EXE_BUILD__;
+          const EXE_VER = '__EXE_VER__';
+          const DEFAULT_OTA_URLS = __OTA_URLS_JSON__.filter(Boolean);
 
+          let mainWin = null, cachedHwid = null, otaBusy = false, pendingVer = '', otaStatus = 'idle';
+
+          function getOtaPaths() {
+            const ud = app.getPath('userData');
+            return { active: path.join(ud, 'kp_ota_active'), stage: path.join(ud, 'kp_ota_stage'), bak: path.join(ud, 'kp_ota_bak'), meta: path.join(ud, 'kp_ota_meta.json') };
+          }
+          function readOtaMeta() {
+            try { const p = getOtaPaths().meta; if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) {}
+            return { activeBuild: 0, activeVer: '', customUrl: '' };
+          }
+          function writeOtaMeta(m) { try { fs.writeFileSync(getOtaPaths().meta, JSON.stringify(m, null, 2), 'utf8'); } catch (e) {} }
+          function isValidWwwDir(dir) {
+            try {
+              const chk = OTA_APP_ID === 'kp-personal' ? ['index.html', 'index-si.html', 'kp-ui.js', 'kp-rules.js'] : ['index.html', 'index-si.html', 'kp-ui.js'];
+              for (const fn of chk) { const fp = path.join(dir, fn); if (!fs.existsSync(fp) || fs.statSync(fp).size < 30000) return false; }
+              return true;
+            } catch (e) { return false; }
+          }
+          function getActiveWwwDir() {
+            const bundled = path.join(__dirname, '..', 'www'), m = readOtaMeta(), active = getOtaPaths().active;
+            return (m.activeBuild > EXE_BUILD && isValidWwwDir(active)) ? active : bundled;
+          }
+          function httpFetchBuf(urlStr, redirects) {
+            return new Promise((resolve, reject) => {
+              if ((redirects || 0) > 5) return reject(new Error('redirects'));
+              const mod = /^https:/i.test(urlStr) ? https : http;
+              const req = mod.get(urlStr, { timeout: 15000, headers: { 'Cache-Control': 'no-cache' } }, (res) => {
+                if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) { res.resume(); return resolve(httpFetchBuf(new URL(res.headers.location, urlStr).toString(), (redirects || 0) + 1)); }
+                if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+                const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('end', () => resolve(Buffer.concat(chunks)));
+              });
+              req.on('error', reject); req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+            });
+          }
+          function notifyWinJs(type, detail) {
+            try { if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.executeJavaScript('window.kpOtaEvent&&window.kpOtaEvent(' + JSON.stringify(type) + ',' + JSON.stringify(detail || '') + ');').catch(() => {}); } catch (e) {}
+          }
+          function copyDirSync(src, dst) {
+            fs.mkdirSync(dst, { recursive: true });
+            for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+              const s = path.join(src, entry.name), d = path.join(dst, entry.name);
+              if (entry.isDirectory()) copyDirSync(s, d); else fs.copyFileSync(s, d);
+            }
+          }
+          async function checkOtaWin(manual) {
+            if (otaBusy) return; otaBusy = true; otaStatus = 'checking';
+            try {
+              const meta = readOtaMeta(), curBuild = Math.max(EXE_BUILD, Number(meta.activeBuild || 0));
+              const curVer = meta.activeBuild > EXE_BUILD ? (meta.activeVer || EXE_VER) : EXE_VER;
+              const urls = []; if (meta.customUrl) urls.push(meta.customUrl);
+              for (const u of DEFAULT_OTA_URLS) if (u && !urls.includes(u)) urls.push(u);
+              if (!urls.length) { otaStatus = 'idle'; if (manual) notifyWinJs('nourl', ''); return; }
+              let reached = false;
+              for (let base of urls) {
+                if (!base.endsWith('/')) base += '/';
+                try {
+                  const vj = JSON.parse((await httpFetchBuf(base + 'version.json?t=' + Date.now())).toString('utf8'));
+                  if (vj.app !== OTA_APP_ID) continue;
+                  reached = true;
+                  const rBuild = Number(vj.build || 0), rVer = String(vj.version || '');
+                  if (rBuild <= curBuild) { otaStatus = 'uptodate'; if (manual) notifyWinJs('uptodate', rVer || curVer); return; }
+                  const files = Array.isArray(vj.files) ? vj.files : []; if (!files.length) continue;
+                  otaStatus = 'downloading'; notifyWinJs('downloading', rVer);
+                  const paths = getOtaPaths();
+                  try { fs.rmSync(paths.stage, { recursive: true, force: true }); } catch (e) {}
+                  copyDirSync(path.join(__dirname, '..', 'www'), paths.stage);
+                  for (const fn of files) {
+                    if (!fn || fn.includes('..') || fn.includes('/') || fn.includes('\\')) continue;
+                    fs.writeFileSync(path.join(paths.stage, fn), await httpFetchBuf(base + fn + '?t=' + Date.now()));
+                  }
+                  const astro = path.join(paths.stage, 'astronomy.browser.min.js');
+                  if (fs.existsSync(astro) && fs.statSync(astro).size > 10000) {
+                    for (const hf of ['index.html', 'index-si.html']) {
+                      const hp = path.join(paths.stage, hf);
+                      if (fs.existsSync(hp)) fs.writeFileSync(hp, fs.readFileSync(hp, 'utf8').replace(/https:\/\/cdn\.jsdelivr\.net\/npm\/astronomy-engine@2\.1\.19\/astronomy\.browser\.min\.js/g, 'astronomy.browser.min.js'), 'utf8');
+                    }
+                  }
+                  if (isValidWwwDir(paths.stage)) {
+                    try { fs.rmSync(paths.bak, { recursive: true, force: true }); } catch (e) {}
+                    if (fs.existsSync(paths.active)) fs.renameSync(paths.active, paths.bak);
+                    fs.renameSync(paths.stage, paths.active);
+                    try { fs.rmSync(paths.bak, { recursive: true, force: true }); } catch (e) {}
+                    meta.activeBuild = rBuild; meta.activeVer = rVer; writeOtaMeta(meta);
+                    pendingVer = rVer; otaStatus = 'ready'; notifyWinJs('ready', rVer); return;
+                  }
+                  try { fs.rmSync(paths.stage, { recursive: true, force: true }); } catch (e) {}
+                } catch (e) {}
+              }
+              otaStatus = 'error'; if (manual && !reached) notifyWinJs('error', 'network');
+            } finally { otaBusy = false; }
+          }
           function computeHardwareId() {
             if (cachedHwid) return cachedHwid;
             let raw = '';
             try {
-              const out = execSync('reg query "HKLM\\SOFTWARE\\Microsoft\\Cryptography" /v MachineGuid', {
-                encoding: 'utf8',
-                timeout: 3000,
-                windowsHide: true
-              });
-              const m = /MachineGuid\s+REG_SZ\s+([0-9a-fA-F-]+)/.exec(out);
-              if (m && m[1]) raw = m[1].trim().toLowerCase();
+              const out = execSync('reg query "HKLM\\SOFTWARE\\Microsoft\\Cryptography" /v MachineGuid', { encoding: 'utf8', timeout: 3000, windowsHide: true });
+              const m = /MachineGuid\s+REG_SZ\s+([0-9a-fA-F-]+)/.exec(out); if (m && m[1]) raw = m[1].trim().toLowerCase();
             } catch (e) {}
-            if (!raw) {
-              const cpus = os.cpus() || [];
-              raw = [os.hostname(), os.platform(), os.arch(), cpus[0] ? cpus[0].model : 'pc'].join('|');
-            }
+            if (!raw) { const cpus = os.cpus() || []; raw = [os.hostname(), os.platform(), os.arch(), cpus[0] ? cpus[0].model : 'pc'].join('|'); }
             const hash = crypto.createHash('sha256').update('KP-WIN-HWID-V1|' + raw).digest();
-            const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-            let s1 = '', s2 = '';
-            for (let i = 0; i < 4; i++) {
-              s1 += chars[hash[i] % chars.length];
-              s2 += chars[hash[i + 4] % chars.length];
-            }
-            cachedHwid = 'KP-' + s1 + '-' + s2;
-            return cachedHwid;
+            const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s1 = '', s2 = '';
+            for (let i = 0; i < 4; i++) { s1 += chars[hash[i] % chars.length]; s2 += chars[hash[i + 4] % chars.length]; }
+            return (cachedHwid = 'KP-' + s1 + '-' + s2);
           }
-
+          function loadAppFile(preferFile) {
+            const dir = getActiveWwwDir(), t = path.join(dir, preferFile || 'index-si.html'), fb = path.join(dir, 'index.html');
+            mainWin.loadFile(fs.existsSync(t) ? t : fb);
+          }
           function createWindow() {
-            const icoPath = path.join(__dirname, '..', 'build', 'icon.ico');
+            const ico = path.join(__dirname, '..', 'build', 'icon.ico');
             mainWin = new BrowserWindow({
-              width: 1280,
-              height: 820,
-              minWidth: 960,
-              minHeight: 640,
-              title: 'KP Personal Master — Professional Desktop Edition',
-              show: false,
-              backgroundColor: '#eef2f6',
-              icon: fs.existsSync(icoPath) ? icoPath : undefined,
-              autoHideMenuBar: false,
-              webPreferences: {
-                preload: path.join(__dirname, 'preload.js'),
-                contextIsolation: true,
-                nodeIntegration: false,
-                sandbox: false
-              }
+              width: 1280, height: 820, minWidth: 960, minHeight: 640, title: PRODUCT_NAME + ' — Professional Desktop Edition',
+              show: false, backgroundColor: '#eef2f6', icon: fs.existsSync(ico) ? ico : undefined,
+              webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false }
             });
-
-            const wwwDir = path.join(__dirname, '..', 'www');
-            const siFile = path.join(wwwDir, 'index-si.html');
-            const enFile = path.join(wwwDir, 'index.html');
-            mainWin.loadFile(fs.existsSync(siFile) ? siFile : enFile);
-            mainWin.once('ready-to-show', () => { mainWin.maximize(); mainWin.show(); });
-
-            mainWin.webContents.setWindowOpenHandler(({ url }) => {
-              if (/^https?:\/\//i.test(url)) {
-                shell.openExternal(url);
-                return { action: 'deny' };
-              }
-              return { action: 'allow' };
-            });
-
+            loadAppFile('index-si.html');
+            mainWin.once('ready-to-show', () => { mainWin.maximize(); mainWin.show(); setTimeout(() => checkOtaWin(false), 3500); });
+            mainWin.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//i.test(url)) { shell.openExternal(url); return { action: 'deny' }; } return { action: 'allow' }; });
             mainWin.webContents.on('context-menu', (_ev, params) => {
               const items = [];
-              if (params.isEditable) {
-                items.push({ role: 'cut', label: 'Cut' });
-                items.push({ role: 'copy', label: 'Copy' });
-                items.push({ role: 'paste', label: 'Paste' });
-                items.push({ type: 'separator' });
-                items.push({ role: 'selectAll', label: 'Select All' });
-              } else if (params.selectionText && params.selectionText.trim().length > 0) {
-                items.push({ role: 'copy', label: 'Copy' });
-                items.push({ role: 'selectAll', label: 'Select All' });
-              }
-              if (items.length > 0) {
-                Menu.buildFromTemplate(items).popup({ window: mainWin });
-              }
+              if (params.isEditable) items.push({ role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { type: 'separator' }, { role: 'selectAll' });
+              else if (params.selectionText && params.selectionText.trim()) items.push({ role: 'copy' }, { role: 'selectAll' });
+              if (items.length) Menu.buildFromTemplate(items).popup({ window: mainWin });
             });
-
-            const menuTpl = [
-              {
-                label: 'File',
-                submenu: [
-                  {
-                    label: '🇱🇰 සිංහල (Sinhala)',
-                    click: () => { if (fs.existsSync(siFile)) mainWin.loadFile(siFile); }
-                  },
-                  {
-                    label: '🇬🇧 English',
-                    click: () => { if (fs.existsSync(enFile)) mainWin.loadFile(enFile); }
-                  },
-                  { type: 'separator' },
-                  {
-                    label: '🖨️ Print Current Screen',
-                    accelerator: 'CmdOrCtrl+P',
-                    click: () => mainWin.webContents.print({ silent: false, printBackground: true })
-                  },
-                  { type: 'separator' },
-                  { role: 'quit', label: 'Exit' }
-                ]
-              },
-              {
-                label: 'Edit',
-                submenu: [
-                  { role: 'undo' },
-                  { role: 'redo' },
-                  { type: 'separator' },
-                  { role: 'cut' },
-                  { role: 'copy' },
-                  { role: 'paste' },
-                  { role: 'selectAll' }
-                ]
-              },
-              {
-                label: 'View',
-                submenu: [
-                  { role: 'reload' },
-                  { type: 'separator' },
-                  { role: 'resetZoom' },
-                  { role: 'zoomIn' },
-                  { role: 'zoomOut' },
-                  { type: 'separator' },
-                  { role: 'togglefullscreen' }
-                ]
-              },
-              {
-                label: 'Help',
-                submenu: [
-                  {
-                    label: 'Show PC Hardware ID',
-                    click: () => {
-                      dialog.showMessageBox(mainWin, {
-                        type: 'info',
-                        title: 'KP Personal Master — PC Info',
-                        message: 'PC Hardware ID: ' + computeHardwareId(),
-                        detail: 'W. Vihanga Rasanjana Withanage — KP Personal Master Desktop (100% Offline)'
-                      });
-                    }
-                  }
-                ]
-              }
-            ];
-            Menu.setApplicationMenu(Menu.buildFromTemplate(menuTpl));
+            Menu.setApplicationMenu(Menu.buildFromTemplate([
+              { label: 'File', submenu: [
+                { label: '🇱🇰 සිංහල (Sinhala)', click: () => loadAppFile('index-si.html') },
+                { label: '🇬🇧 English', click: () => loadAppFile('index.html') },
+                { type: 'separator' },
+                { label: '🔄 Check for Update', click: () => checkOtaWin(true) },
+                { label: '🖨️ Print', accelerator: 'CmdOrCtrl+P', click: () => mainWin.webContents.print({ silent: false, printBackground: true }) },
+                { type: 'separator' }, { role: 'quit', label: 'Exit' }
+              ]},
+              { label: 'Edit', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+              { label: 'View', submenu: [{ role: 'reload' }, { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' }] },
+              { label: 'Help', submenu: [{ label: 'Show PC Hardware ID', click: () => dialog.showMessageBox(mainWin, { type: 'info', title: PRODUCT_NAME, message: 'PC Hardware ID: ' + computeHardwareId(), detail: PRODUCT_NAME + ' Desktop (100% Offline + Auto-Update)' }) }] }
+            ]));
           }
-
-          ipcMain.on('kp:get-hwid', (e) => {
-            e.returnValue = computeHardwareId();
+          ipcMain.on('kp:get-hwid', (e) => { e.returnValue = computeHardwareId(); });
+          ipcMain.on('kp:read-clip', (e) => { try { e.returnValue = clipboard.readText() || ''; } catch (err) { e.returnValue = ''; } });
+          ipcMain.on('kp:write-clip', (e, txt) => { try { clipboard.writeText(String(txt || '')); e.returnValue = true; } catch (err) { e.returnValue = false; } });
+          ipcMain.on('kp:ota-info', (e) => {
+            const m = readOtaMeta();
+            e.returnValue = { native: true, platform: 'windows', app: OTA_APP_ID, currentVer: m.activeBuild > EXE_BUILD ? (m.activeVer || EXE_VER) : EXE_VER, currentBuild: Math.max(EXE_BUILD, Number(m.activeBuild || 0)), pendingVer, customUrl: m.customUrl || '', status: otaStatus };
           });
-          ipcMain.on('kp:read-clip', (e) => {
-            try { e.returnValue = clipboard.readText() || ''; } catch (err) { e.returnValue = ''; }
-          });
-          ipcMain.on('kp:write-clip', (e, txt) => {
-            try { clipboard.writeText(String(txt || '')); e.returnValue = true; } catch (err) { e.returnValue = false; }
-          });
-
-          ipcMain.handle('kp:open-external', async (_e, url) => {
-            if (/^https?:\/\//i.test(String(url || ''))) await shell.openExternal(url);
-          });
-
+          ipcMain.on('kp:ota-set-url', (e, url) => { const m = readOtaMeta(); let u = String(url || '').trim(); if (u && !u.endsWith('/')) u += '/'; m.customUrl = u; writeOtaMeta(m); e.returnValue = true; });
+          ipcMain.on('kp:ota-check', () => checkOtaWin(true));
+          ipcMain.on('kp:ota-apply', (_e, pref) => { pendingVer = ''; loadAppFile(pref || 'index-si.html'); });
+          ipcMain.handle('kp:open-external', async (_e, url) => { if (/^https?:\/\//i.test(String(url || ''))) await shell.openExternal(url); });
           async function loadHtmlInHiddenWin(html) {
-            const tmpFile = path.join(os.tmpdir(), 'kp-report-' + Date.now() + '.html');
-            fs.writeFileSync(tmpFile, html, 'utf8');
-            const w = new BrowserWindow({
-              show: false,
-              width: 900,
-              height: 1200,
-              webPreferences: { nodeIntegration: false, contextIsolation: true }
-            });
-            await w.loadFile(tmpFile);
-            await new Promise((r) => setTimeout(r, 250));
-            return { w, tmpFile };
+            const tmp = path.join(os.tmpdir(), 'kp-report-' + Date.now() + '.html'); fs.writeFileSync(tmp, html, 'utf8');
+            const w = new BrowserWindow({ show: false, width: 900, height: 1200, webPreferences: { nodeIntegration: false, contextIsolation: true } });
+            await w.loadFile(tmp); await new Promise((r) => setTimeout(r, 250)); return { w, tmp };
           }
-
           ipcMain.handle('kp:save-pdf', async (_e, { html, defaultName }) => {
-            const safe = String(defaultName || 'KP-Personal-Report').replace(/[\\/:*?"<>|]+/g, '_');
-            const pick = await dialog.showSaveDialog(mainWin, {
-              title: 'Save KP A4 PDF Report',
-              defaultPath: path.join(app.getPath('documents'), safe + '.pdf'),
-              filters: [{ name: 'PDF Document', extensions: ['pdf'] }]
-            });
+            const safe = String(defaultName || 'KP-Report').replace(/[\\/:*?"<>|]+/g, '_');
+            const pick = await dialog.showSaveDialog(mainWin, { title: 'Save KP A4 PDF', defaultPath: path.join(app.getPath('documents'), safe + '.pdf'), filters: [{ name: 'PDF', extensions: ['pdf'] }] });
             if (pick.canceled || !pick.filePath) return { canceled: true };
-            const { w, tmpFile } = await loadHtmlInHiddenWin(html);
-            try {
-              const buf = await w.webContents.printToPDF({
-                pageSize: 'A4',
-                printBackground: true,
-                margins: { top: 0.4, bottom: 0.4, left: 0.4, right: 0.4 }
-              });
-              fs.writeFileSync(pick.filePath, buf);
-              shell.openPath(pick.filePath);
-              return { saved: true, path: pick.filePath };
-            } finally {
-              w.destroy();
-              try { fs.unlinkSync(tmpFile); } catch (e) {}
-            }
+            const { w, tmp } = await loadHtmlInHiddenWin(html);
+            try { const buf = await w.webContents.printToPDF({ pageSize: 'A4', printBackground: true, margins: { top: 0.4, bottom: 0.4, left: 0.4, right: 0.4 } }); fs.writeFileSync(pick.filePath, buf); shell.openPath(pick.filePath); return { saved: true, path: pick.filePath }; }
+            finally { w.destroy(); try { fs.unlinkSync(tmp); } catch (e) {} }
           });
-
           ipcMain.handle('kp:print-html', async (_e, { html }) => {
-            const { w, tmpFile } = await loadHtmlInHiddenWin(html);
-            return new Promise((resolve) => {
-              w.webContents.print({ silent: false, printBackground: true }, (ok) => {
-                w.destroy();
-                try { fs.unlinkSync(tmpFile); } catch (e) {}
-                resolve({ printed: !!ok });
-              });
-            });
+            const { w, tmp } = await loadHtmlInHiddenWin(html);
+            return new Promise((resolve) => w.webContents.print({ silent: false, printBackground: true }, (ok) => { w.destroy(); try { fs.unlinkSync(tmp); } catch (e) {} resolve({ printed: !!ok }); }));
           });
-
-          app.whenReady().then(() => {
-            createWindow();
-            app.on('activate', () => {
-              if (BrowserWindow.getAllWindows().length === 0) createWindow();
-            });
-          });
-
-          app.on('window-all-closed', () => {
-            if (process.platform !== 'darwin') app.quit();
-          });
+          app.whenReady().then(() => { createWindow(); app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); }); });
+          app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
           EOF
 
-          cat > pc_build/package.json << 'EOF'
-          {
-            "name": "kp-personal-master-desktop",
-            "version": "2.0.0",
-            "description": "KP Personal Master — Professional Offline Desktop Software",
-            "author": "W. Vihanga Rasanjana Withanage",
-            "main": "electron/main.js",
-            "scripts": {
-              "dist": "electron-builder --win --x64"
-            },
-            "devDependencies": {
-              "electron": "^31.7.7",
-              "electron-builder": "^25.1.8"
-            },
-            "build": {
-              "appId": "com.kpastrology.personal.desktop",
-              "productName": "KP Personal Master",
-              "directories": {
-                "buildResources": "build",
-                "output": "dist"
-              },
-              "files": [
-                "electron/**/*",
-                "www/**/*",
-                "build/icon.ico"
-              ],
-              "win": {
-                "icon": "build/icon.ico",
-                "target": [
-                  { "target": "nsis", "arch": ["x64"] },
-                  { "target": "portable", "arch": ["x64"] }
-                ]
-              },
-              "nsis": {
-                "oneClick": false,
-                "allowToChangeInstallationDirectory": true,
-                "createDesktopShortcut": true,
-                "createStartMenuShortcut": true,
-                "shortcutName": "KP Personal Master",
-                "artifactName": "KP-Personal-Master-Windows-Setup.exe"
-              },
-              "portable": {
-                "artifactName": "KP-Personal-Master-Windows-Portable.exe"
+          node -e "
+            const fs = require('fs');
+            const isPers = fs.existsSync('pc_build/www/kp-rules.js');
+            const appKey = isPers ? 'kp-personal' : 'kp-pro';
+            const productName = isPers ? 'KP Personal Master' : 'KP Astrology AI Pro';
+            const pkgName = isPers ? 'kp-personal-master-desktop' : 'kp-astrology-ai-pro-desktop';
+            const appId = isPers ? 'com.kpastrology.personal.desktop' : 'com.kpastrology.aipro.desktop';
+            const setupExe = isPers ? 'KP-Personal-Master-Windows-Setup.exe' : 'KP-Astrology-AI-Pro-Windows-Setup.exe';
+            const portExe = isPers ? 'KP-Personal-Master-Windows-Portable.exe' : 'KP-Astrology-AI-Pro-Windows-Portable.exe';
+            const owner = (process.env.REPO_OWNER || '').toLowerCase();
+            const repo = process.env.REPO_NAME || '';
+            const isPriv = (process.env.IS_PRIVATE || 'false').toLowerCase() === 'true';
+            const runNo = parseInt(process.env.GITHUB_RUN_NUMBER || '1', 10) || 1;
+            let baseVer = isPers ? '7.0.0' : '50.0.0', baseBuild = isPers ? 70000 : 500000;
+            try { const vj = JSON.parse(fs.readFileSync('pc_build/www/version.json', 'utf8')); if (vj.version) baseVer = vj.version; if (vj.build) baseBuild = Number(vj.build); } catch (e) {}
+            const exeBuild = baseBuild + (runNo % 9000);
+            const exeVer = baseVer + '-r' + runNo;
+            const liveUrl = isPriv ? '' : ('https://' + owner + '.github.io/' + repo + '/');
+            const cfUrl = isPers ? '' : 'https://kp-astrology-pro-ai.vihangarasanjanawithanage39.workers.dev/';
+            let s = fs.readFileSync('pc_build/electron/main.js', 'utf8');
+            s = s.replace(/__APP_KEY__/g, appKey).replace(/__PRODUCT_NAME__/g, productName).replace(/__EXE_BUILD__/g, String(exeBuild)).replace(/__EXE_VER__/g, exeVer).replace(/__OTA_URLS_JSON__/g, JSON.stringify([liveUrl, cfUrl]));
+            fs.writeFileSync('pc_build/electron/main.js', s, 'utf8');
+            const pkg = {
+              name: pkgName, version: baseVer, description: productName + ' — Offline Desktop Software (Auto-Update)',
+              author: 'W. Vihanga Rasanjana Withanage', main: 'electron/main.js',
+              scripts: { dist: 'electron-builder --win --x64' },
+              devDependencies: { electron: '^31.7.7', 'electron-builder': '^25.1.8' },
+              build: {
+                appId, productName, directories: { buildResources: 'build', output: 'dist' },
+                files: ['electron/**/*', 'www/**/*', 'build/icon.ico'],
+                win: { icon: 'build/icon.ico', target: [{ target: 'nsis', arch: ['x64'] }, { target: 'portable', arch: ['x64'] }] },
+                nsis: { oneClick: false, allowToChangeInstallationDirectory: true, createDesktopShortcut: true, createStartMenuShortcut: true, shortcutName: productName, artifactName: setupExe },
+                portable: { artifactName: portExe }
               }
-            }
-          }
-          EOF
+            };
+            fs.writeFileSync('pc_build/package.json', JSON.stringify(pkg, null, 2), 'utf8');
+            console.log('Configured Windows Desktop:', { appKey, productName, exeBuild, exeVer, setupExe });
+          "
 
       - name: Obfuscate Desktop App & Electron Code
         working-directory: pc_build
@@ -357,28 +293,10 @@ jobs:
           npm install --no-save --no-audit --no-fund javascript-obfuscator
           for jsf in www/kp-ui.js www/kp-ai.js; do
             if [ -f "$jsf" ]; then
-              npx javascript-obfuscator "$jsf" --output "$jsf" \
-                --compact true \
-                --string-array true \
-                --string-array-encoding base64 \
-                --string-array-threshold 0.8 \
-                --rename-globals false \
-                --control-flow-flattening false \
-                --self-defending false \
-                --target browser
-              echo "Obfuscated $jsf for Windows .exe"
+              npx javascript-obfuscator "$jsf" --output "$jsf" --compact true --string-array true --string-array-encoding base64 --string-array-threshold 0.8 --rename-globals false --control-flow-flattening false --self-defending false --target browser
             fi
           done
-          npx javascript-obfuscator electron/main.js --output electron/main.js \
-            --compact true \
-            --string-array true \
-            --string-array-encoding base64 \
-            --string-array-threshold 0.75 \
-            --rename-globals false \
-            --control-flow-flattening false \
-            --self-defending false \
-            --target node
-          echo "Obfuscated electron/main.js for Windows .exe"
+          npx javascript-obfuscator electron/main.js --output electron/main.js --compact true --string-array true --string-array-encoding base64 --string-array-threshold 0.75 --rename-globals false --control-flow-flattening false --self-defending false --target node
 
       - name: Install Electron & Build Windows .exe (Setup + Portable)
         working-directory: pc_build
@@ -394,20 +312,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          SETUP_EXE="pc_build/dist/KP-Personal-Master-Windows-Setup.exe"
-          PORT_EXE="pc_build/dist/KP-Personal-Master-Windows-Portable.exe"
-          ls -lh pc_build/dist/
-
+          if [ -f pc_build/www/kp-rules.js ]; then
+            SETUP_EXE="pc_build/dist/KP-Personal-Master-Windows-Setup.exe"
+            PORT_EXE="pc_build/dist/KP-Personal-Master-Windows-Portable.exe"
+            REL_TITLE="KP Personal Master (Android APK + Windows PC .exe)"
+          else
+            SETUP_EXE="pc_build/dist/KP-Astrology-AI-Pro-Windows-Setup.exe"
+            PORT_EXE="pc_build/dist/KP-Astrology-AI-Pro-Windows-Portable.exe"
+            REL_TITLE="KP Astrology AI Pro (Android APK + Windows PC .exe)"
+          fi
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest "$SETUP_EXE" "$PORT_EXE" --clobber
           else
-            gh release create latest "$SETUP_EXE" "$PORT_EXE" \
-              --title "KP Personal Master (Android APK + Windows PC .exe)" \
-              --notes "100% Offline KP Personal Master for Android & Windows PC (Setup Installer + Pendrive Portable .exe)."
+            gh release create latest "$SETUP_EXE" "$PORT_EXE" --title "$REL_TITLE" --notes "100% Offline Windows PC Software with Silent In-App Auto-Update."
           fi
-
-          SETUP_URL="https://github.com/${{ github.repository }}/releases/latest/download/KP-Personal-Master-Windows-Setup.exe"
-          PORT_URL="https://github.com/${{ github.repository }}/releases/latest/download/KP-Personal-Master-Windows-Portable.exe"
-          echo "### 💻 Windows PC Software Download Links" >> $GITHUB_STEP_SUMMARY
-          echo "- **Installer (Desktop Shortcut):** [KP-Personal-Master-Windows-Setup.exe]($SETUP_URL)" >> $GITHUB_STEP_SUMMARY
-          echo "- **Pendrive Portable (No Install):** [KP-Personal-Master-Windows-Portable.exe]($PORT_URL)" >> $GITHUB_STEP_SUMMARY
